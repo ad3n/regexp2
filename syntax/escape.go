@@ -20,7 +20,14 @@ func Escape(input string) string {
 		buf.Grow(len(input))
 		buf.WriteString(input[:i])
 		for _, ch := range input[i:] {
-			escape(&buf, ch, false)
+			switch ch {
+			case ' ':
+				buf.WriteString(`\x20`)
+			case '#':
+				buf.WriteString(`\x23`)
+			default:
+				escape(&buf, ch, false)
+			}
 		}
 
 		return buf.String()

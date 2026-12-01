@@ -2,6 +2,7 @@ package regexp2
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -53,6 +54,30 @@ func TestBacktrack_CatastrophicTimeout(t *testing.T) {
 				t.Errorf("Match timed out too late (%v instead of expected %v)", elapsed, timeout+lateAllowance)
 			}
 		})
+	}
+}
+
+func TestMatchTimeoutOmitsInput(t *testing.T) {
+	t.Cleanup(StopTimeoutClock)
+	re := MustCompile(`(a+)+b`)
+	re.MatchTimeout = 10 * time.Millisecond
+	input := strings.Repeat("a", 30) + strings.Repeat("x", 1024*1024)
+	matched, err := re.MatchString(input)
+	if err == nil {
+		t.Fatal("expected a timeout error")
+	}
+	if matched {
+		t.Fatal("unexpected match")
+	}
+	if !errors.Is(err, ErrMatchTimeout) {
+		t.Error("timeout error does not wrap ErrMatchTimeout")
+	}
+	if !errors.Is(fmt.Errorf("matching document: %w", err), ErrMatchTimeout) {
+		t.Error("wrapped timeout error does not match ErrMatchTimeout")
+	}
+	const want = "match timeout after 10ms"
+	if got := err.Error(); got != want {
+		t.Fatalf("timeout message: got %d bytes, want %q", len(got), want)
 	}
 }
 
@@ -431,7 +456,7 @@ func TestEscapeUnescape_Basic(t *testing.T) {
 	}
 
 	//confirm one way
-	if want, got := `\#\$\^\*\+\(\)\{\}<>\\\|\.\ `, s2; want != got {
+	if want, got := `\x23\$\^\*\+\(\)\{\}<>\\\|\.\x20`, s2; want != got {
 		t.Fatalf("Wanted '%v'\nGot '%v'", want, got)
 	}
 
@@ -730,6 +755,47 @@ func TestRunNegativeDigit(t *testing.T) {
 	}
 	if !m {
 		t.Fatalf("Expected match")
+	}
+}
+
+func TestNegatedCategoryUnion(t *testing.T) {
+	for _, tc := range []struct {
+		pattern string
+		input   string
+		want    bool
+	}{
+		{`[\W\d]`, "1", true},
+		{`[\W\d]`, "٣", true},
+		{`[\W\d]`, "!", true},
+		{`[\W\d]`, "A", false},
+		{`[\d\W]`, "1", true},
+		{`[\d\W]`, "٣", true},
+		{`[^\W\d]`, "1", false},
+		{`[^\W\d]`, "٣", false},
+		{`[^\W\d]`, "_", true},
+		{`[\S\p{Zs}]`, " ", true},
+		{`[\S\p{Zs}]`, "\u2003", true},
+		{`[\S\p{Zs}]`, "A", true},
+		{`[\S\p{Zs}]`, "\t", false},
+		{`[\P{L}\p{Lu}]`, "A", true},
+		{`[\P{L}\p{Lu}]`, "Σ", true},
+		{`[\P{L}\p{Lu}]`, "1", true},
+		{`[\P{L}\p{Lu}]`, "σ", false},
+		{`[^\P{L}\p{Lu}]`, "É", false},
+		{`[^\P{L}\p{Lu}]`, "é", true},
+		{`[\P{L}\P{Lu}]`, "a", true},
+		{`[\P{L}\P{Lu}]`, "A", false},
+		{`(?i)\P{Lu}`, "1", true},
+		{`(?i)\P{Lu}`, "a", false},
+		{`(?i)\P{Lu}`, "A", false},
+		{`(?i)\P{Lu}`, "ǅ", false},
+		{`(?i)[\P{Lu}\p{Greek}]`, "σ", true},
+		{`(?i)[\P{Lu}\p{Greek}]`, "a", false},
+	} {
+		re := MustCompile(tc.pattern)
+		if got, err := re.MatchString(tc.input); err != nil || got != tc.want {
+			t.Errorf("%s on %q = %v, %v; want %v, nil", tc.pattern, tc.input, got, err, tc.want)
+		}
 	}
 }
 
