@@ -113,7 +113,10 @@ func getPooledReplaceBuffer(neededBytes, maxSize int) (bytes.Buffer, *[]byte) {
 	return *bytes.NewBuffer(buf[:0]), pooled
 }
 
-func putPooledReplaceBuffer(buf *bytes.Buffer, pooled *[]byte) {
-	*pooled = buf.Bytes()
+func putPooledReplaceBuffer(buf *bytes.Buffer, pooled *[]byte, maxSize int) {
+	if buf.Cap() != cap(*pooled) && keepCacheBytes(maxSize, buf.Cap()) {
+		*pooled = buf.Bytes()
+	}
+
 	pooledByteBuffers.put(pooled)
 }

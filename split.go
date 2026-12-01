@@ -4,7 +4,15 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"sync"
 )
+
+const (
+	maxCachedSplitParts = 4096
+	minPooledSplitInput = 64
+)
+
+var splitPartsPool = sync.Pool{New: func() any { return new([]string) }}
 
 // Split splits the given input string using the pattern and returns
 // a slice of the parts. Count limits the number of matches to process.
@@ -52,17 +60,40 @@ func (re *Regexp) Split(input string, count int) ([]string, error) {
 	if re.RightToLeft() {
 		priorIndex = len(input)
 	}
-	var retVal []string
-	matched := false
 
 	origin := re.stringSearchOrigin(input, -1, d.runeStart)
 	m, err := runner.scan(d.runes, text, origin, d.runeStart, -1, scanCaptures, re.MatchTimeout)
+	if m == nil {
+		if err != nil {
+			return nil, err
+		}
+
+		return []string{input}, nil
+	}
+
+	var retVal []string
+	var pooled *[]string
+	switch {
+	case len(input) < minPooledSplitInput:
+		retVal = make([]string, 0, re.capsize+1)
+	default:
+		pooled = splitPartsPool.Get().(*[]string)
+		retVal = *pooled
+		defer func() {
+			*pooled = nil
+			if cap(retVal) <= maxCachedSplitParts {
+				clear(retVal)
+				*pooled = retVal[:0]
+			}
+
+			splitPartsPool.Put(pooled)
+		}()
+	}
 
 	for ; m != nil && count > 0; m, err = runner.scan(d.runes, text, m.textpos, m.textpos, m.RuneLength, scanCaptures, re.MatchTimeout) {
 		if m.balancing {
 			compactBalancedMatches(m)
 		}
-		matched = true
 		start, end := matchInputSpan(m)
 		if re.RightToLeft() {
 			retVal = append(retVal, input[end:priorIndex])
@@ -90,15 +121,15 @@ func (re *Regexp) Split(input string, count int) ([]string, error) {
 		return nil, err
 	}
 
-	if !matched {
-		return []string{input}, nil
-	}
-
 	if re.RightToLeft() {
 		retVal = append(retVal, input[:priorIndex])
 		slices.Reverse(retVal)
 	} else {
 		retVal = append(retVal, input[priorIndex:])
 	}
+	if pooled != nil {
+		return slices.Clone(retVal), nil
+	}
+
 	return retVal, nil
 }

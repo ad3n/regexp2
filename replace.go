@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"slices"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/ad3n/regexp2/v2/helpers"
@@ -19,8 +20,17 @@ const (
 	replaceWholeString    = -4
 )
 
-// MatchEvaluator is a function that takes a match and returns a replacement string to be used
-type MatchEvaluator func(Match) string
+type (
+	// MatchEvaluator is a function that takes a match and returns a replacement string to be used
+	MatchEvaluator func(Match) string
+
+	rtlReplacementText struct {
+		runes  []rune
+		mapper stringByteMapper
+		ascii  bool
+		valid  bool
+	}
+)
 
 // Three very similar algorithms appear below: replace (pattern),
 // replace (evaluator), and split.
@@ -99,7 +109,22 @@ func replace(regex *Regexp, data *syntax.ReplacerData, evaluator MatchEvaluator,
 		return input, nil
 	}
 
-	buf := &bytes.Buffer{}
+	var scratch [64]byte
+	if len(input) <= len(scratch) {
+		return replaceEvaluated(regex, evaluator, input, count, m, bytes.NewBuffer(scratch[:0]))
+	}
+
+	limit := regex.optimizations.MaxCachedReplaceBufferLength
+	buf, pooledBuf := getPooledReplaceBuffer(0, limit)
+	if pooledBuf != nil {
+		defer putPooledReplaceBuffer(&buf, pooledBuf, limit)
+	}
+
+	return replaceEvaluated(regex, evaluator, input, count, m, &buf)
+}
+
+func replaceEvaluated(regex *Regexp, evaluator MatchEvaluator, input string, count int, m *Match, buf *bytes.Buffer) (string, error) {
+	var err error
 
 	if !regex.RightToLeft() {
 		prevat := 0
@@ -155,7 +180,7 @@ func replace(regex *Regexp, data *syntax.ReplacerData, evaluator MatchEvaluator,
 		}
 	}
 
-	return buf.String(), nil
+	return replacementResult(buf, input), nil
 }
 
 // matchInputSpan returns the UTF-8 byte range of m in its original string input.
@@ -165,6 +190,14 @@ func matchInputSpan(m *Match) (start, end int) {
 		return start, start + length
 	}
 	return m.RuneIndex, m.RuneIndex + m.RuneLength
+}
+
+func replacementResult(buf *bytes.Buffer, input string) string {
+	if string(buf.Bytes()) == input {
+		return input
+	}
+
+	return buf.String()
 }
 
 func replaceRunnerLTR(regex *Regexp, data *syntax.ReplacerData, input string, startAt, count int) (string, error) {
@@ -206,9 +239,10 @@ func replaceRunnerLTR(regex *Regexp, data *syntax.ReplacerData, input string, st
 		return input, nil
 	}
 
-	buf, pooledBuf := getPooledReplaceBuffer(len(input), regex.optimizations.MaxCachedReplaceBufferLength)
+	limit := regex.optimizations.MaxCachedReplaceBufferLength
+	buf, pooledBuf := getPooledReplaceBuffer(len(input), limit)
 	if pooledBuf != nil {
-		defer putPooledReplaceBuffer(&buf, pooledBuf)
+		defer putPooledReplaceBuffer(&buf, pooledBuf, limit)
 	}
 
 	prevat := 0
@@ -238,7 +272,7 @@ func replaceRunnerLTR(regex *Regexp, data *syntax.ReplacerData, input string, st
 	if prevat < len(text) {
 		writeUnmatched(&buf, input, &d, prevat, len(text))
 	}
-	return buf.String(), nil
+	return replacementResult(&buf, input), nil
 }
 
 func replaceRunnerRTL(regex *Regexp, data *syntax.ReplacerData, input string, startAt, count int) (string, error) {
@@ -252,8 +286,8 @@ func replaceRunnerRTL(regex *Regexp, data *syntax.ReplacerData, input string, st
 	textInfo := runner.stringMatchText(input, text, 0, 0)
 	parts := runner.replaceParts
 	runner.replaceParts = nil
+	limit := regex.optimizations.MaxCachedReplaceBufferLength
 	defer func() {
-		limit := regex.optimizations.MaxCachedReplaceBufferLength
 		if cap(parts) <= maxCachedReplaceParts && keepCacheBytes(limit, cap(parts)*int(unsafe.Sizeof(""))) {
 			clear(parts)
 			runner.replaceParts = parts[:0]
@@ -279,12 +313,24 @@ func replaceRunnerRTL(regex *Regexp, data *syntax.ReplacerData, input string, st
 		return input, nil
 	}
 
-	buf, pooledBuf := getPooledReplaceBuffer(len(input), regex.optimizations.MaxCachedReplaceBufferLength)
+	buf, pooledBuf := getPooledReplaceBuffer(len(input), limit)
 	if pooledBuf != nil {
-		defer putPooledReplaceBuffer(&buf, pooledBuf)
+		defer putPooledReplaceBuffer(&buf, pooledBuf, limit)
+	}
+
+	source := rtlReplacementText{
+		runes: text,
+		ascii: d.ascii,
+		valid: d.ascii || utf8.ValidString(input),
+		mapper: stringByteMapper{
+			input:   input,
+			runePos: len(text),
+			bytePos: len(input),
+		},
 	}
 
 	prevat := len(text)
+	literalReplacement := len(data.Rules) == 1 && data.Rules[0] >= 0
 
 	for m != nil {
 		if m.balancing {
@@ -292,16 +338,17 @@ func replaceRunnerRTL(regex *Regexp, data *syntax.ReplacerData, input string, st
 		}
 
 		local := m.runeSliceIndex()
-		if local+m.RuneLength != prevat {
-			// As in writeUnmatched, only ASCII permits copying original bytes.
-			if d.ascii {
-				parts = append(parts, input[local+m.RuneLength:prevat])
-			} else {
-				parts = append(parts, string(text[local+m.RuneLength:prevat]))
-			}
+		if end := local + m.RuneLength; end != prevat {
+			parts = append(parts, source.span(end, prevat))
 		}
+
 		prevat = local
-		replacementImplRTL(data, &parts, m)
+		switch {
+		case literalReplacement:
+			parts = append(parts, data.Strings[data.Rules[0]])
+		default:
+			parts = replacementImplRTL(data, parts, m, &source)
+		}
 
 		count--
 		if count == 0 {
@@ -315,14 +362,14 @@ func replaceRunnerRTL(regex *Regexp, data *syntax.ReplacerData, input string, st
 	}
 
 	if prevat > 0 {
-		writeUnmatched(&buf, input, &d, 0, prevat)
+		buf.WriteString(source.span(0, prevat))
 	}
 
 	for _, part := range slices.Backward(parts) {
 		buf.WriteString(part)
 	}
 
-	return buf.String(), nil
+	return replacementResult(&buf, input), nil
 }
 
 // Given a Match, emits into the StringBuilder the evaluated
@@ -356,41 +403,52 @@ func replacementImpl(data *syntax.ReplacerData, buf *bytes.Buffer, m *Match) {
 	}
 }
 
-func replacementImplRTL(data *syntax.ReplacerData, al *[]string, m *Match) {
-	l := *al
-	buf := &bytes.Buffer{}
+func (t *rtlReplacementText) span(start, end int) string {
+	if t.ascii {
+		return t.mapper.input[start:end]
+	}
 
-	// The caller reverses the complete segment list, so emit each
-	// replacement's fragments in reverse order as well.
-	for i := len(data.Rules) - 1; i >= 0; i-- {
-		r := data.Rules[i]
-		buf.Reset()
-		if r >= 0 { // string lookup
-			l = append(l, data.Strings[r])
-		} else if r < -replaceSpecials { // group lookup
-			m.groupValueAppendToBuf(-replaceSpecials-1-r, buf)
-			l = append(l, buf.String())
-		} else {
-			switch -replaceSpecials - 1 - r { // special insertion patterns
+	if !t.valid {
+		return string(t.runes[start:end])
+	}
+
+	byteEnd := t.mapper.byteIndex(end)
+	if start == 0 {
+		return t.mapper.input[:byteEnd]
+	}
+
+	return t.mapper.input[t.mapper.byteIndex(start):byteEnd]
+}
+
+func (t *rtlReplacementText) group(m *Match, group int) string {
+	if m.matchcount[group] == 0 {
+		return ""
+	}
+
+	start := m.matchIndex(group)
+	return t.span(start, start+m.matchLength(group))
+}
+
+func replacementImplRTL(data *syntax.ReplacerData, parts []string, m *Match, source *rtlReplacementText) []string {
+	for _, r := range slices.Backward(data.Rules) {
+		switch {
+		case r >= 0:
+			parts = append(parts, data.Strings[r])
+		case r < -replaceSpecials:
+			parts = append(parts, source.group(m, -replaceSpecials-1-r))
+		default:
+			switch -replaceSpecials - 1 - r {
 			case replaceLeftPortion:
-				end := m.runeSliceIndex()
-				for i := 0; i < end; i++ {
-					buf.WriteRune(m.text.runes[i])
-				}
+				parts = append(parts, source.span(0, m.runeSliceIndex()))
 			case replaceRightPortion:
-				for i := m.runeSliceIndex() + m.RuneLength; i < len(m.text.runes); i++ {
-					buf.WriteRune(m.text.runes[i])
-				}
+				parts = append(parts, source.span(m.runeSliceIndex()+m.RuneLength, len(source.runes)))
 			case replaceLastGroup:
-				m.groupValueAppendToBuf(m.GroupCount()-1, buf)
+				parts = append(parts, source.group(m, m.GroupCount()-1))
 			case replaceWholeString:
-				for i := 0; i < len(m.text.runes); i++ {
-					buf.WriteRune(m.text.runes[i])
-				}
+				parts = append(parts, source.span(0, len(source.runes)))
 			}
-			l = append(l, buf.String())
 		}
 	}
 
-	*al = l
+	return parts
 }
