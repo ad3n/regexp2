@@ -16,10 +16,19 @@ func Escape(input string) string {
 			continue
 		}
 
+		if r > 0xffff {
+			continue
+		}
+
 		var buf strings.Builder
 		buf.Grow(len(input))
 		buf.WriteString(input[:i])
 		for _, ch := range input[i:] {
+			if ch > 0xffff {
+				buf.WriteRune(ch)
+				continue
+			}
+
 			switch ch {
 			case ' ':
 				buf.WriteString(`\x20`)
@@ -70,6 +79,9 @@ func escape(b *strings.Builder, r rune, force bool) {
 			break
 		}
 		b.WriteString(`\u`)
+		if r < 0x1000 {
+			b.WriteByte('0')
+		}
 		b.WriteString(strconv.FormatInt(int64(r), 16))
 	}
 }
