@@ -120,6 +120,67 @@ when you need capture histories or independently owned matches.
 
 The internals of `regexp2` always operate on `[]rune` so `RuneIndex` and `RuneLength` data in a `Match` always reference a position in `rune`s rather than `byte`s (even if the input was given as a string). `ByteRange()` provides UTF-8 byte offsets, matching the original string input for string APIs. It's advisable to use the provided `String()` methods when you do not need explicit offsets. `ByteRange()` lazily caches byte offsets on the shared match text, so the first call on captures from the same match is not safe to run concurrently with other `ByteRange()` calls on that match.
 
+### Reusing replacement output
+
+`AppendReplace` appends the same bytes that `Replace` would return. Pass a buffer
+with enough capacity to avoid allocating a new result for each call.
+
+```go
+re := regexp2.MustCompile(`([a-z]+)`)
+dst := make([]byte, 0, 1024)
+for _, input := range []string{"one two", "three"} {
+    var err error
+    dst, err = re.AppendReplace(dst[:0], input, "<$1>", -1, -1)
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Printf("%s\n", dst)
+}
+```
+
+The returned slice belongs to the caller. Copy it before reusing the buffer if
+you need to retain the bytes. On error the original slice is returned. Initial
+setup, pool misses, and buffer growth can still allocate.
+
+For callbacks, `AppendReplaceFunc(dst, input, evaluator, startAt, count)`
+accepts the same `func(Match) string` as `ReplaceFunc`. You can retain the match
+after the callback returns. The engine still allocates storage for those matches.
+
+Use `ReplaceViewFunc` when the callback only needs group positions. It returns
+a string and borrows capture storage from the runner. Use `AppendReplaceViewFunc`
+with the same callback to reuse a destination slice.
+
+```go
+re := regexp2.MustCompile(`(cat)|(dog)`, regexp2.RightToLeft)
+replacePet := func(v regexp2.MatchView) string {
+    if _, _, ok := v.GroupRange(1); ok {
+        return "kitten"
+    }
+    return "puppy"
+}
+result, err := re.ReplaceViewFunc("cat and dog", replacePet, -1, -1)
+if err != nil {
+    log.Fatal(err)
+}
+fmt.Println(result) // kitten and puppy
+
+dst := make([]byte, 0, 64)
+dst, err = re.AppendReplaceViewFunc(dst, "cat and dog", replacePet, -1, -1)
+if err != nil {
+    log.Fatal(err)
+}
+```
+
+With warm pools and enough buffer capacity, `ReplaceViewFunc` can reuse the
+input string when unchanged. A changed result typically needs one allocation
+for its string. `AppendReplaceViewFunc` can avoid that allocation. The callback
+itself may allocate.
+
+Callbacks run in search order. Output stays in input order. The view expires
+when the callback returns. Copy any rune indexes and lengths you need to keep.
+On error, `ReplaceViewFunc` returns an empty string and `AppendReplaceViewFunc`
+returns the original destination. Earlier callbacks may already have run.
+
 ## Compatibility and Unicode case folding
 
 `regexp2`'s behavior and compatibility goals are different depending on the mode.
@@ -240,7 +301,7 @@ The defaults are intentionally bounded:
 | `OptionIsCodeGen()` | false | Compile-time find-optimization analysis for [`regexp2cg`](https://github.com/dlclark/regexp2cg). | Per compiled regexp, during `Compile` or `MustCompile`. | Enables more expensive analysis intended for generated engines. Do not use it for normal interpreter execution; the interpreter defaults intentionally avoid this extra compile-time cost. |
 | `OptionMaxBacktrackingStackSize(n)` | 100,000 | The interpreter's per-match backtracking stack. | Per pooled runner. The initial allocation and subsequent growth are capped at the configured number of integer slots; the runner pool may retain stacks at their high-water size for reuse. | Lowering this bounds backtracking memory more tightly but may reject complex matches sooner with `ErrBacktrackingStackLimit`. Raising it permits deeper backtracking and increases possible memory use. A negative value disables the limit. |
 | `OptionMaxCachedRuneBufferLength(n)` | 256K runes | String APIs that run through pooled runners, such as `MatchString`, `FindStringMatch`, and replacement-pattern `Replace`, when converting input strings to the engine's internal `[]rune` representation. | Process-wide shared `sync.Pool` retention by size class. This does not grow per compiled regexp or per input string; the practical working set follows recent and concurrent use across all regexps and can be dropped by GC. | Raising this can reduce allocations for repeated searches on large strings, at the cost of retaining larger buffers for reuse. Lowering it reduces retained buffer memory but can increase allocations. Setting it to `0` disables rune buffer caching. |
-| `OptionMaxCachedReplaceBufferLength(n)` | 256 KB | Replacement-pattern `Replace` calls that build output through a shared byte buffer. | Process-wide shared `sync.Pool` retention by size class after replacement-pattern `Replace` runs. It does not grow from evaluator-based `ReplaceFunc` output and is shared across compiled regexps. | Raising this lets larger replacement outputs use pooled buffers and can reduce allocations. Lowering it prevents larger output buffers from being retained, so large replacements allocate directly. |
+| `OptionMaxCachedReplaceBufferLength(n)` | 256 KB | Temporary output buffers for `Replace`, `ReplaceFunc`, and `ReplaceViewFunc`, and right-to-left replacement parts. | Limits retained bytes per buffer. A shared pool reuses byte buffers. Each pooled runner can retain cleared storage for right-to-left replacement parts. `AppendReplace` writes directly into caller-owned storage. | Raising this lets larger replacement outputs use pooled buffers and can reduce allocations. Lowering it prevents larger output buffers from being retained, so large replacements allocate directly. |
 | `OptionMaxCachedReplacerDataEntries(n)` | `16` | `Replace` with replacement pattern strings, after the replacement pattern is parsed into reusable replacement data. | Per compiled regexp. The cache grows as distinct cacheable replacement strings are used with `Replace`, up to this entry count. | Raising this helps when a single compiled regexp is used with many recurring replacement patterns. It increases per-regexp cache memory and lock-protected cache bookkeeping. Setting it to `0` disables this cache. |
 | `OptionMaxCachedReplacerDataBytes(n)` | 4 KB | The parsed replacement-pattern cache. Replacement strings longer than this are parsed for the call but not retained. | Per compiled regexp, combined with `OptionMaxCachedReplacerDataEntries`. Only replacement strings whose source text is at or below this size can add parsed data to the cache. | Raising this helps if large replacement patterns are reused. It can retain more memory per cached replacement. Lowering it avoids keeping unusual large replacement patterns around. |
 | `OptionDisableCharClassASCIIBitmap()` | false | Compile-time preparation of character classes and first-character prefix sets. By default, character classes with ASCII membership get a small bitmap used by `CharIn`. | Per compiled regexp, during `Compile` or `MustCompile`. Each eligible character class can hold one small bitmap; this does not scale with match concurrency or input size. | Leaving this false speeds up ASCII-heavy character class checks at the cost of a small amount of per-char-class memory and compile-time work. Setting to true can reduce memory for large numbers of compiled char classes in regexps, but ASCII character class matching may be slower. |

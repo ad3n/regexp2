@@ -72,6 +72,8 @@ type Regexp struct {
 	// leftContextRunes is used when code is nil (registered engines).
 	// The interpreter reads the same value from code.LeftContextRunes.
 	leftContextRunes int
+	evaluatorKind    syntax.NodeType
+	evaluatorRune    rune
 	options          RegexOptions // options
 	debug            bool
 }
@@ -133,6 +135,7 @@ func compile(expr string, c compileConfig) (*Regexp, error) {
 		}
 	}
 	re.findFirstChar = compileFindFirstChar(code)
+	re.initEvaluatorSearch(tree.Root)
 	re.initCaptureNames()
 	re.initCaches()
 	return re, nil
@@ -222,7 +225,23 @@ func (re *Regexp) Replace(input, replacement string, startAt, count int) (string
 		return "", err
 	}
 
-	return replace(re, data, nil, input, startAt, count)
+	return replace(re, data, input, startAt, count, nil)
+}
+
+// AppendReplace appends the result of Replace to dst. It returns the original
+// dst on error. Reuse the returned slice with [:0] to avoid output allocations.
+func (re *Regexp) AppendReplace(dst []byte, input, replacement string, startAt, count int) ([]byte, error) {
+	data, err := re.getReplacerData(replacement)
+	if err != nil {
+		return dst, err
+	}
+
+	result, err := replace(re, data, input, startAt, count, &dst)
+	if err != nil {
+		return dst, err
+	}
+
+	return append(dst, result...), nil
 }
 
 func (re *Regexp) getReplacerData(replacement string) (*syntax.ReplacerData, error) {
@@ -254,7 +273,23 @@ func (re *Regexp) getReplacerData(replacement string) (*syntax.ReplacerData, err
 // us to skip past possible matches at the start of the input (left or right depending on RightToLeft option).
 // Set startAt and count to -1 to go through the whole string.
 func (re *Regexp) ReplaceFunc(input string, evaluator MatchEvaluator, startAt, count int) (string, error) {
-	return replace(re, nil, evaluator, input, startAt, count)
+	return re.replaceFunc(nil, input, evaluator, startAt, count)
+}
+
+// AppendReplaceFunc appends the result of ReplaceFunc to dst and returns the
+// original dst on error. The evaluator may retain its Match after it returns.
+// Use AppendReplaceViewFunc when only temporary capture positions are needed.
+func (re *Regexp) AppendReplaceFunc(dst []byte, input string, evaluator MatchEvaluator, startAt, count int) ([]byte, error) {
+	if evaluator == nil {
+		return dst, errors.New("regexp2: nil match evaluator")
+	}
+
+	result, err := re.replaceFunc(&dst, input, evaluator, startAt, count)
+	if err != nil {
+		return dst, err
+	}
+
+	return append(dst, result...), nil
 }
 
 // FindStringMatch searches the input string for a Regexp match

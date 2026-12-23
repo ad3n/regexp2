@@ -920,25 +920,10 @@ func executeDefault(r *Runner) error {
 			continue
 
 		case syntax.Setloop, syntax.Setloopatomic:
-
-			c := r.operand(1)
-
-			if c > r.forwardchars() {
-				c = r.forwardchars()
-			}
-
-			set := r.code.Sets[r.operand(0)]
-			i := c
-
-			for ; i > 0; i-- {
-				if !set.Contains(r.forwardcharnext()) {
-					r.backwardnext()
-					break
-				}
-			}
-
-			if c > i && r.operator == syntax.Setloop {
-				r.trackPush2(c-i-1, r.textPos()-r.bump())
+			limit := min(r.operand(1), r.forwardchars())
+			matched := r.consumeSet(r.code.Sets[r.operand(0)], limit)
+			if matched > 0 && r.operator == syntax.Setloop {
+				r.trackPush2(matched-1, r.textPos()-r.bump())
 			}
 
 			r.advance(2)
@@ -1393,6 +1378,34 @@ func (r *Runner) forwardchars() int {
 		return r.Runtextpos
 	}
 	return r.Runtextend - r.Runtextpos
+}
+
+func (r *Runner) consumeSet(set *syntax.CharSet, limit int) int {
+	if r.rightToLeft || r.checkInterrupt != nil {
+		for i := 0; i < limit; i++ {
+			if !set.Contains(r.forwardcharnext()) {
+				r.backwardnext()
+				return i
+			}
+		}
+
+		return limit
+	}
+
+	text := r.Runtext[r.Runtextpos : r.Runtextpos+limit]
+	var matched int
+	if ranges := set.GetIfNRanges(1); ranges != nil && !set.IsNegated() {
+		matched = helpers.IndexOfAnyExceptInRange(text, ranges[0].First, ranges[0].Last)
+	} else {
+		matched = helpers.IndexOfAnyExceptInSet(text, *set)
+	}
+
+	if matched < 0 {
+		matched = limit
+	}
+
+	r.Runtextpos += matched
+	return matched
 }
 
 func (r *Runner) forwardcharnext() rune {

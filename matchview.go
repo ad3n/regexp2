@@ -2,7 +2,8 @@ package regexp2
 
 import "errors"
 
-// MatchView provides the capture positions of a match during FindRunesMatches.
+// MatchView provides the capture positions of a match during FindRunesMatches,
+// ReplaceViewFunc and AppendReplaceViewFunc.
 // It borrows the engine's storage and is valid only until the callback returns.
 // Copy the values returned by GroupRange to retain positions; copying a
 // MatchView does not extend its lifetime. The zero value has no groups.
